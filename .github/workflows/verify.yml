@@ -1,0 +1,17 @@
+name: Verify Rails and Sidekiq project suggestions
+on:
+  push:
+    branches: [checks/devtop-rails-intel]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-26-intel
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 'fb8be94bef9e8e3cb524650d1591130e13b6fe66'
+          persist-credentials: false
+      - run: swift --version && xcodebuild -version
+      - run: swift test --parallel
