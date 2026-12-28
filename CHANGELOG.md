@@ -4,6 +4,9 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+### Added
+- Rails projects without a Procfile get a Sidekiq worker suggestion when Sidekiq is a direct dependency.
+
 ## [1.0.3] – 2026-12-23
 
 ### Security

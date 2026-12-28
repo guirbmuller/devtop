@@ -278,11 +278,32 @@ public enum StackSuggest {
         } else if out.isEmpty, fm.fileExists(atPath: root + "/bin/rails") {
             let p = take(["rails", "backend", "web", "app"], api: true)
             out.append(.init(name: "web", command: "bin/rails server" + (p.map { " -p \($0)" } ?? ""), port: p))
+            if hasSidekiqDependency(root) {
+                out.append(.init(name: "sidekiq", command: "bundle exec sidekiq"))
+            }
         }
         if out.isEmpty, ["compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"].contains(where: { fm.fileExists(atPath: root + "/" + $0) }) {
             out.append(.init(name: "containers", command: "docker compose up"))
         }
         return out
+    }
+
+    private static func hasSidekiqDependency(_ root: String) -> Bool {
+        if let gemfile = try? String(contentsOfFile: root + "/Gemfile", encoding: .utf8),
+           gemfile.range(of: #"(?m)^\h*gem(?:\h+|\h*\(\h*)(["'])sidekiq\1"#, options: .regularExpression) != nil {
+            return true
+        }
+        // A transitive dependency in the specs section doesn't imply the app runs Sidekiq.
+        guard let lockfile = try? String(contentsOfFile: root + "/Gemfile.lock", encoding: .utf8) else { return false }
+        let lines = lockfile.split(whereSeparator: \.isNewline)
+        guard let dependencies = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == "DEPENDENCIES" }) else { return false }
+        for line in lines.dropFirst(dependencies + 1) {
+            let dependency = line.trimmingCharacters(in: .whitespaces)
+            if dependency.isEmpty { continue }
+            guard line.first?.isWhitespace == true else { break }
+            if dependency == "sidekiq" || dependency == "sidekiq!" || dependency.hasPrefix("sidekiq (") { return true }
+        }
+        return false
     }
 
     /// The web server's own script, when the dev script also starts a database server
