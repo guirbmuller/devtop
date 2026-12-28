@@ -1,0 +1,17 @@
+name: Test project update documentation against the macOS build
+on:
+  push:
+    branches: [checks/devtop-fields]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 'e096e49be67adfca6fec305af01e229804bba413'
+          persist-credentials: false
+      - run: swift --version && xcodebuild -version && git --version
+      - run: swift test --parallel
