@@ -1,0 +1,206 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index edf0046..360048e 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -5,6 +5,7 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
+ ## [Unreleased]
+ 
+ ### Added
++- Importing a port list or restoring a backup now tells you which ports stayed with a different local owner. The command-line import shows the same messages.
+ - **Ignore extra folders when restarting on code changes.** Set `watch_ignore` on a part with `add_project` or `update_project` so files written by tests or other tools don't restart it. Use paths relative to the part's folder, or `[]` to clear the list.
+ 
+ ## [1.0.4] – 2026-12-31
+diff --git a/Sources/App/Backup.swift b/Sources/App/Backup.swift
+index 30ab153..bdb7fff 100644
+--- a/Sources/App/Backup.swift
++++ b/Sources/App/Backup.swift
+@@ -30,8 +30,8 @@ import SwiftUI
+         return Result { try SettingsBackup.decode(try Data(contentsOf: url)) }
+     }
+ 
+-    /// Keeps a copy of what is here now, then restores. Returns where the copy went.
+-    static func restore(_ b: SettingsBackup, _ plan: SettingsBackup.Plan, model: Model) throws -> String {
++    /// Keeps a copy of what is here now and reports ports kept during restore.
++    static func restore(_ b: SettingsBackup, _ plan: SettingsBackup.Plan, model: Model) throws -> (copy: String, conflicts: [PortBook.Conflict]) {
+         try FileManager.default.createDirectory(atPath: SettingsBackup.folder, withIntermediateDirectories: true)
+         let copy = SettingsBackup.folder + "/" + SettingsBackup.fileName().replacingOccurrences(of: ".devtop", with: " (before restore).devtop")
+         try current(model).encoded().write(to: URL(fileURLWithPath: copy), options: .atomic)
+@@ -45,9 +45,12 @@ import SwiftUI
+             }
+         }
+         for t in plan.newTasks { TaskStore.shared.save(t) }
+-        if let p = b.ports, !p.reserved.isEmpty || !p.ranges.isEmpty { PortBookFile.update { $0.merge(p) } }
++        var conflicts: [PortBook.Conflict] = []
++        if let p = b.ports, !p.reserved.isEmpty || !p.ranges.isEmpty {
++            conflicts = PortBookFile.merge(p).conflicts
++        }
+         for (k, v) in b.preferenceValues { UserDefaults.standard.set(v, forKey: k) }
+-        return copy
++        return (copy, conflicts)
+     }
+ }
+ 
+@@ -118,8 +121,9 @@ struct RestoreSheet: View {
+             Button("Cancel") { dismiss() }.secondaryAction().keyboardShortcut(.cancelAction)
+             Button("Restore") {
+                 do {
+-                    let copy = try BackupFlow.restore(backup, plan, model: model)
+-                    done("Restored. Your previous settings are in \((copy as NSString).abbreviatingWithTildeInPath). Some preferences apply the next time Devtop opens.")
++                    let (copy, conflicts) = try BackupFlow.restore(backup, plan, model: model)
++                    let summary = "Restored. Your previous settings are in \((copy as NSString).abbreviatingWithTildeInPath). Some preferences apply the next time Devtop opens."
++                    done(([summary] + conflicts.map(\.message)).joined(separator: "\n"))
+                     dismiss()
+                 } catch { failed = "Nothing was changed: \(error.localizedDescription)" }
+             }
+diff --git a/Sources/App/ReservedPorts.swift b/Sources/App/ReservedPorts.swift
+index ce3c952..7ea0274 100644
+--- a/Sources/App/ReservedPorts.swift
++++ b/Sources/App/ReservedPorts.swift
+@@ -9,11 +9,12 @@ import SwiftUI
+         (try? String(contentsOfFile: path, encoding: .utf8)).map { PortBook(importing: PortRegistry(markdown: $0), stacks: stacks) }
+     }
+     /// Puts the file's ports into Devtop's list and keeps the list here from now on. The file itself isn't changed.
+-    static func takeOver(_ book: PortBook, model: Model) {
+-        guard !Demo.on else { return }
+-        PortBookFile.update { $0.merge(book) }
++    static func takeOver(_ book: PortBook, model: Model) -> [PortBook.Conflict] {
++        guard !Demo.on else { return [] }
++        let result = PortBookFile.merge(book)
+         UserDefaults.standard.set(PortBookFile.own, forKey: "portsRegistry")
+         model.portsChanged()
++        return result.conflicts
+     }
+     static func save(_ p: ReservedPort, replacing old: ReservedPort?, model: Model) {
+         guard !Demo.on else { return }
+@@ -35,6 +36,8 @@ struct TakeOverPortsSheet: View {
+     let path: String, model: Model
+     @Environment(\.dismiss) private var dismiss
+     @State private var book: PortBook?
++    @State private var conflicts: [PortBook.Conflict] = []
++    @State private var showingConflicts = false
+     var body: some View {
+         SheetFrame(title: "Keep the Port List in Devtop", symbol: "checklist",
+                    subtitle: "One list for your projects and everything else that has a port. Devtop gives out new ports from it, and so do the agents you connected.") {
+@@ -52,11 +55,20 @@ struct TakeOverPortsSheet: View {
+                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+         } footer: {
+             Button("Cancel") { dismiss() }.secondaryAction().keyboardShortcut(.cancelAction)
+-            Button("Keep It in Devtop") { if let book { PortListFlow.takeOver(book, model: model) }; dismiss() }
+-                .primaryAction().keyboardShortcut(.defaultAction).disabled(book == nil)
++            Button("Keep It in Devtop") {
++                guard let book else { return }
++                conflicts = PortListFlow.takeOver(book, model: model)
++                if conflicts.isEmpty { dismiss() } else { showingConflicts = true }
++            }
++            .primaryAction().keyboardShortcut(.defaultAction).disabled(book == nil)
+         }
+         .frame(width: 480)
+         .onAppear { book = PortListFlow.read(path, stacks: model.stacks.stacks) }
++        .alert("Existing port reservations kept", isPresented: $showingConflicts) {
++            Button("OK") { dismiss() }
++        } message: {
++            Text(conflicts.map(\.message).joined(separator: "\n"))
++        }
+     }
+     private func line(_ symbol: String, _ title: String, _ n: Int, _ note: String) -> some View {
+         HStack(spacing: 10) {
+diff --git a/Sources/Engine/PortBook.swift b/Sources/Engine/PortBook.swift
+index 183da0d..3ce75c6 100644
+--- a/Sources/Engine/PortBook.swift
++++ b/Sources/Engine/PortBook.swift
+@@ -47,12 +47,32 @@ public struct PortBook: Codable, Hashable, Sendable {
+         folder = r.scope
+     }
+ 
+-    /// Adds another book's ports, keeping what is here where both have one.
+-    public mutating func merge(_ b: PortBook) {
+-        for e in b.reserved where !reserved.contains(where: { $0.port == e.port }) { reserved.append(e) }
++    public struct Conflict: Equatable, Sendable {
++        public let port: UInt16
++        public let kept: String
++        public let incoming: String
++
++        public var message: String {
++            "\(port) stays with \(kept). The imported list gives it to \(incoming)."
++        }
++    }
++
++    /// Keep existing reservations and report only ports whose owners disagree.
++    @discardableResult public mutating func merge(_ b: PortBook) -> [Conflict] {
++        var conflicts: [Conflict] = []
++        for entry in b.reserved {
++            if let local = reserved.first(where: { $0.port == entry.port }) {
++                if local.owner != entry.owner {
++                    conflicts.append(Conflict(port: entry.port, kept: local.owner, incoming: entry.owner))
++                }
++            } else {
++                reserved.append(entry)
++            }
++        }
+         if ranges.isEmpty { ranges = b.ranges }
+         if passing.isEmpty { passing = b.passing }
+         folder = folder ?? b.folder
++        return conflicts
+     }
+ 
+     /// Whether names a list uses for a project mean this saved one: its folder, or the one around it.
+@@ -72,6 +92,13 @@ public enum PortBookFile {
+     public static func load() -> PortBook {
+         FileManager.default.contents(atPath: path).flatMap { try? JSONDecoder().decode(PortBook.self, from: $0) } ?? PortBook()
+     }
++    /// Check the owners inside the same lock that protects the update.
++    public static func merge(_ incoming: PortBook) -> (book: PortBook, conflicts: [PortBook.Conflict]) {
++        var conflicts: [PortBook.Conflict] = []
++        let book = update { conflicts = $0.merge(incoming) }
++        return (book, conflicts)
++    }
++
+     /// Changes the book as it is on disk now, under a lock, as StackFile does.
+     @discardableResult public static func update(_ change: (inout PortBook) -> Void) -> PortBook {
+         let dir = (path as NSString).deletingLastPathComponent
+diff --git a/Sources/devtop/main.swift b/Sources/devtop/main.swift
+index 80e8588..653325e 100644
+--- a/Sources/devtop/main.swift
++++ b/Sources/devtop/main.swift
+@@ -95,7 +95,8 @@ case "registry":
+         guard let t = try? String(contentsOfFile: file, encoding: .utf8) else { fail("Can't read \(args[2]).") }
+         let book = PortBook(importing: PortRegistry(markdown: t), stacks: StackFile.load())
+         guard !book.reserved.isEmpty || !book.ranges.isEmpty else { fail("No port tables in \(args[2]).") }
+-        let now = PortBookFile.update { $0.merge(book) }
++        let (now, conflicts) = PortBookFile.merge(book)
++        for conflict in conflicts { print(conflict.message) }
+         if ProcessInfo.processInfo.environment["DEVTOP_SUPPORT"] == nil { UserDefaults(suiteName: "io.github.islandboymv.devtop")?.set(PortBookFile.own, forKey: "portsRegistry") }
+         print("Devtop keeps the port list now: \(now.reserved.count) reserved ports, \(now.reserved.filter(\.isLocked).count) of them locked, and \(now.ranges.count) ranges. \(args[2]) isn't read any more.")
+     } else {
+diff --git a/Tests/EngineTests/PortBookTests.swift b/Tests/EngineTests/PortBookTests.swift
+index e3ffd8f..aa5f394 100644
+--- a/Tests/EngineTests/PortBookTests.swift
++++ b/Tests/EngineTests/PortBookTests.swift
+@@ -11,6 +11,27 @@ final class PortBookTests: XCTestCase {
+     }
+     override func tearDownWithError() throws { StackFile.path = before; try FileManager.default.removeItem(atPath: dir) }
+ 
++    func testMatchingOwnerKeepsLocalDetailsWithoutAConflict() {
++        var local = PortBook(), incoming = PortBook()
++        let reservation = ReservedPort(port: 3000, owner: "reports", locked: true)
++        local.reserved = [reservation]
++        incoming.reserved = [ReservedPort(port: 3000, owner: "reports")]
++        XCTAssertTrue(local.merge(incoming).isEmpty)
++        XCTAssertEqual(local.reserved, [reservation])
++    }
++
++    func testImportReportsBothOwnersAndSavesUncontestedPorts() {
++        let local = ReservedPort(port: 3000, owner: "reports")
++        PortBookFile.update { $0.reserved = [local] }
++        var incoming = PortBook()
++        let other = ReservedPort(port: 4000, owner: "admin")
++        incoming.reserved = [ReservedPort(port: 3000, owner: "admin"), other]
++        let result = PortBookFile.merge(incoming)
++        XCTAssertEqual(result.conflicts, [.init(port: 3000, kept: "reports", incoming: "admin")])
++        XCTAssertEqual(result.conflicts.first?.message, "3000 stays with reports. The imported list gives it to admin.")
++        XCTAssertEqual(PortBookFile.load().reserved, [local, other])
++    }
++
+     private let file = """
+     # Ports — `~/code`
+ 
