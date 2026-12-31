@@ -1,0 +1,35 @@
+name: Check repeated devtop registry imports on macOS
+on:
+  push:
+    branches: [checks/registry-34]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: macos-26-intel
+    timeout-minutes: 17
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apply the patch to b86682384
+        run: |
+          git init -q source
+          git -C source fetch -q --depth=1 https://github.com/islandboymv/devtop.git b866823844d9b5da6441f3739bcda6ea4cfa6479
+          git -C source checkout -q --detach FETCH_HEAD
+          git -C source apply ../change.patch
+      - name: Check CLI imports with the same owner and with a new owner
+        working-directory: source
+        run: |
+          swift build --product devtop
+          export DEVTOP_SUPPORT="$RUNNER_TEMP/portbook"
+          mkdir -p "$DEVTOP_SUPPORT"
+          cli="$(swift build --show-bin-path)/devtop"
+          printf '# Ports\n\n| Port | Service |\n|---|---|\n| 3000 | reports |\n' > "$RUNNER_TEMP/PORTS.md"
+          "$cli" registry import "$RUNNER_TEMP/PORTS.md"
+          "$cli" registry import "$RUNNER_TEMP/PORTS.md" | tee ../same.log
+          grep -F '1 reserved ports' ../same.log
+          if grep -F 'stays with' ../same.log; then exit 1; fi
+          sed -i '' 's/reports/admin/' "$RUNNER_TEMP/PORTS.md"
+          "$cli" registry import "$RUNNER_TEMP/PORTS.md" | tee ../changed.log
+          grep -F '3000 stays with reports. The imported list gives it to admin.' ../changed.log
